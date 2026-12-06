@@ -43,6 +43,32 @@ public class ConsumeService : BackgroundService
 - **Enums**: enums are sent as names, so the `enum` list has no numbers. Every enum schema (nullable enums included, also with `UseInlineDefinitionsForEnums`) additionally carries `x-enum-members` (a list of `{name, value}` with the numeric value, ulong enums included) and, for `[Flags]` enums, `x-flags: true`. The `enum` list itself is not changed. Clients should read these extensions to rebuild the enum, a reference template for openapi-generator csharp is `Client/templates/modelEnum.mustache` in Coflnet/AneNotifier (added in PR #47). Limitation: `x-enum-members` uses the C# member names. If the wire name differs (`[JsonStringEnumMemberName]` or a naming policy on the converter) the names do not match the values of the `enum` list.
 - **`object?` properties and dictionary values**: a schema whose type is only `null` (`object?`, the value of `Dictionary<string, object?>`) ends up with no type at all (`{}`) instead of a `null` only type that openapi-generator turns into an enum (`enum: [null]`) that does not compile. This is done on the whole document, also for `allOf` wrappers, references and schemas with enum, properties, items or composition are not touched. Nullable strings, ints etc. are not affected.
 
+## Cassandra speculative reads (0.7.10, opt-in)
+`AddCassandra()` reads `SPECULATIVE_EXECUTION_DELAY_MS` and `SPECULATIVE_EXECUTION_MAX` from the
+`CASSANDRA` and `OLD_CASSANDRA` sections. With a positive delay, a statement no host has answered
+after that many milliseconds is also sent to the next host of the token-aware query plan (another
+replica), up to `SPECULATIVE_EXECUTION_MAX` extra times (default 1, clamped to 1..2). The first answer
+wins. An unset, empty, `0` or negative delay keeps the driver default (no speculation); a value that is
+not a whole number fails startup with an `InvalidOperationException`.
+
+The driver only speculates on statements marked idempotent, and the default idempotence stays `false`,
+so nothing changes until a service marks its safe reads (plain `SELECT`s; never counter updates or
+list appends) with `SetIdempotence(true)`:
+
+```csharp
+var query = table.Where(x => x.Id == id);   // a LINQ CqlQuery<T> is a Statement
+query.SetIdempotence(true);
+var rows = await query.ExecuteAsync();
+
+var prepared = await session.PrepareAsync("SELECT * FROM t WHERE id = ?");
+prepared.SetIdempotence(true);               // inherited by every bound statement
+var result = await session.ExecuteAsync(prepared.Bind(id));
+```
+
+Each speculative execution is a real extra request, so pick a delay above the normal p99 read
+latency. Uses `ConstantSpeculativeExecutionPolicy` of CassandraCSharpDriver (available since 3.x;
+built against 3.23.0).
+
 ## Releasing
 Bump `<Version>` in `Coflnet.Core.csproj` and merge to `main`. The `Package` workflow
 (`.github/workflows/package.yml`) runs the tests, packs, attests the build and publishes `Coflnet.Core`

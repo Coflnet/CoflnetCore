@@ -46,6 +46,7 @@ public static class CassandraServiceExtensions
         Console.WriteLine("Using replication class " + section["REPLICATION_CLASS"]);
         Console.WriteLine("Using replication factor " + section["REPLICATION_FACTOR"]);
         Console.WriteLine("Using user " + section["USER"]);
+        AddSpeculativeExecution(builder, section, sectionName);
         var certificatePaths = section["X509Certificate_PATHS"];
         Console.WriteLine("Using certificate paths " + certificatePaths);
         var validationCertificatePath = section["X509Certificate_VALIDATION_PATH"];
@@ -99,6 +100,19 @@ public static class CassandraServiceExtensions
             session.ChangeKeyspace(defaultKeyspace);
         }
         return session;
+    }
+
+    /// <summary>
+    /// Opt-in: only statements marked idempotent (<c>SetIdempotence(true)</c>) are speculated,
+    /// the default idempotence is left unchanged.
+    /// </summary>
+    private static void AddSpeculativeExecution(Builder builder, IConfigurationSection section, string sectionName)
+    {
+        var settings = SpeculativeExecutionConfiguration.Read(section, sectionName);
+        if (settings == null)
+            return;
+        Console.WriteLine($"Using speculative execution for idempotent statements after {settings.DelayMs} ms, up to {settings.MaxExecutions} extra");
+        builder.WithSpeculativeExecutionPolicy(settings.ToPolicy());
     }
 }
 /// <summary>
