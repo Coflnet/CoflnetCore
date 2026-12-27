@@ -137,6 +137,8 @@ public static class AuthExtensions
         FirebaseAuthException e => e.AuthErrorCode != AuthErrorCode.CertificateFetchFailed,
         // a claim has another type than the Firebase SDK expects
         JsonException => true,
+        // the signature is not base64
+        FormatException => true,
         _ => false
     };
 

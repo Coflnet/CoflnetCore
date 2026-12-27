@@ -125,6 +125,28 @@ public class FirebaseLoginTests
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
     }
 
+    [TestCase("!")]
+    [TestCase("a")]
+    [TestCase("")]
+    [TestCase("c2ln")]
+    public async Task IdTokenWithAnotherSignatureIsRefused(string signature)
+    {
+        var token = IdToken(ProjectId);
+        var changed = token[..(token.LastIndexOf('.') + 1)] + signature;
+
+        using var response = await client.PostAsJsonAsync("/api/auth/firebase", new { authToken = changed });
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+    }
+
+    [Test]
+    public async Task ExpiredIdTokenIsRefused()
+    {
+        using var response = await client.PostAsJsonAsync("/api/auth/firebase", new { authToken = IdToken(ProjectId, TimeSpan.FromHours(-1)) });
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+    }
+
     private static async Task<WebApplication> StartApp()
     {
         var builder = WebApplication.CreateBuilder();
@@ -140,10 +162,10 @@ public class FirebaseLoginTests
         return app;
     }
 
-    private string IdToken(string project)
+    private string IdToken(string project, TimeSpan age = default)
     {
         var key = new X509SecurityKey(certificate) { KeyId = KeyId };
-        var now = DateTime.UtcNow;
+        var now = DateTime.UtcNow + age;
         var token = new JwtSecurityToken(
             $"https://securetoken.google.com/{project}",
             project,
