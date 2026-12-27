@@ -9,8 +9,7 @@ using FirebaseAdmin.Auth;
 using Microsoft.AspNetCore.Mvc;
 using Coflnet.Core;
 using Microsoft.Extensions.Logging;
-using System.Text.Json;
-using System.Text.Json.Serialization;
+using Newtonsoft.Json;
 
 namespace Coflnet.Auth;
 
@@ -69,45 +68,7 @@ public static class AuthExtensions
 
     public static void UseCoflAuthService(this WebApplication app)
     {
-        app.MapPost("/api/auth/firebase", async ([FromBody] TokenContainer request) =>
-        {
-            var authService = app.Services.GetRequiredService<AuthService>();
-            if (request == null)
-            {
-                return Results.BadRequest();
-            }
-            string externalUserId = "";
-            if (!request.AuthToken.StartsWith("ey"))
-            {
-                // is an accesstoken not id
-                HttpClient client = new HttpClient();
-                client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", request.AuthToken);
-                var userInfoResponse = await client.GetStringAsync("https://www.googleapis.com/oauth2/v1/userinfo?alt=json");
-                Console.WriteLine(userInfoResponse);    
-                var userInfo = JsonSerializer.Deserialize<GoogleUserInfo>(userInfoResponse);
-                externalUserId = userInfo.Id;
-            }
-            else
-            {
-            var instance = FirebaseAuth.DefaultInstance ?? throw new ApiException("firebase_not_initialized", "Firebase admin not initialized, make sure to do that in Program.cs");
-                // is an idtoken
-                FirebaseToken decodedToken = await instance
-                    .VerifyIdTokenAsync(request.AuthToken);
-                externalUserId = decodedToken.Subject;
-            }
-            var user = await authService.GetUser(externalUserId!);
-            var userId = user?.Id ?? default;
-            if (user == default)
-            {
-                userId = await authService.CreateUser(externalUserId!, null, null, null);
-            }
-            else
-            {
-                await authService.UpdateUserLastSeenAt(user);
-            }
-            var response = new TokenContainer { AuthToken = authService.CreateTokenFor(userId!) };
-            return Results.Ok(response);
-        })
+        app.MapPost("/api/auth/firebase", ([FromBody] TokenContainer? request) => LoginWithFirebase(app.Services, request))
         .WithName("LoginFirebase")
         .WithDisplayName("Login with Firebase")
         .WithTags("Auth")
@@ -122,22 +83,73 @@ public static class AuthExtensions
         app.UseAuthorization();
     }
 
-    public class GoogleUserInfo
+    private static async Task<IResult> LoginWithFirebase(IServiceProvider services, TokenContainer? request)
     {
-        [JsonPropertyName("id")]
-        public string Id { get; set; }
-        [JsonPropertyName("email")]
-        public string Email { get; set; }
-        [JsonPropertyName("verified_email")]
-        public bool VerifiedEmail { get; set; }
-        [JsonPropertyName("name")]
-        public string Name { get; set; }
-        [JsonPropertyName("given_name")]
-        public string GivenName { get; set; }
-        [JsonPropertyName("family_name")]
-        public string FamilyName { get; set; }
-        [JsonPropertyName("picture")]
-        public string Picture { get; set; }
+        if (string.IsNullOrWhiteSpace(request?.AuthToken))
+            return Results.BadRequest();
+
+        var firebase = FirebaseAuth.DefaultInstance ?? throw new ApiException("firebase_not_initialized", "Firebase admin not initialized, make sure to do that in Program.cs");
+        var externalUserId = await VerifyFirebaseIdToken(firebase, request.AuthToken);
+        if (externalUserId == null)
+            return Results.Unauthorized();
+
+        var authService = services.GetRequiredService<AuthService>();
+        var userId = await GetOrCreateUserId(authService, externalUserId);
+        return Results.Ok(new TokenContainer { AuthToken = authService.CreateTokenFor(userId) });
+    }
+
+    /// <summary>
+    /// Returns the Firebase user id, or null if the token is not a valid ID token of the configured project.
+    /// Google access tokens are refused: nothing in them proves which app they were issued for.
+    /// </summary>
+    internal static async Task<string?> VerifyFirebaseIdToken(FirebaseAuth firebase, string idToken)
+    {
+        if (!IsReadableJwt(idToken))
+            return null;
+
+        try
+        {
+            return (await firebase.VerifyIdTokenAsync(idToken)).Subject;
+        }
+        catch (Exception e) when (IsInvalidToken(e))
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The Firebase SDK crashes on a header or payload that is not a JSON object.</summary>
+    private static bool IsReadableJwt(string token)
+    {
+        try
+        {
+            _ = new JsonWebToken(token);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsInvalidToken(Exception exception) => exception switch
+    {
+        // Google being unreachable says nothing about the token
+        FirebaseAuthException e => e.AuthErrorCode != AuthErrorCode.CertificateFetchFailed,
+        // a claim has another type than the Firebase SDK expects
+        JsonException => true,
+        // the signature is not base64
+        FormatException => true,
+        _ => false
+    };
+
+    private static async Task<Guid> GetOrCreateUserId(AuthService authService, string externalUserId)
+    {
+        var user = await authService.GetUser(externalUserId);
+        if (user == null)
+            return await authService.CreateUser(externalUserId, null, null, null);
+
+        await authService.UpdateUserLastSeenAt(user);
+        return user.Id;
     }
 
     public static Guid GetUserId(this ControllerBase controller)
